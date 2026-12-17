@@ -1,14 +1,35 @@
 /**
- * 默认配置（原 worker.js CONFIG_DEFAULTS，逐字搬移，未改行为）。
+ * 默认配置。
  *
  * 所有配置项均可被环境变量覆盖（推荐在 wrangler.toml 的 [vars]
  * 中设置），环境变量未设置时使用这里的默认值。
+ *
+ * 注意：本对象是**只读模板**。`loadConfig` 必须返回浅拷贝——
+ * 直接返回这里的数组/对象引用会让任何一次原地修改（sort/push）
+ * 永久污染整个 isolate 的默认配置。
+ */
+
+/**
+ * @type {{
+ *   allowedHosts: string[],
+ *   upstreams: import("../types.js").Upstream[],
+ *   rewriteLocation: boolean,
+ *   rewriteCookies: boolean,
+ *   cookieDomainMode: "strip" | "rewrite",
+ *   rewriteRequestOrigin: boolean,
+ *   addDiagnosticHeaders: boolean,
+ *   upstreamTimeoutMs: number,
+ *   enableHealthCheck: boolean,
+ * }}
  */
 export const CONFIG_DEFAULTS = {
   /**
    * 允许访问此 Worker 的对外域名。
    *
    * 请求的 HTTP Host 必须在此列表中，否则返回 421。
+   *
+   * 留空 ≠ 放行所有：代码会回落到占位域名 `example.com`，
+   * 真实域名全部 421。这是刻意的 fail-closed。
    */
   allowedHosts: ["example.com"],
 

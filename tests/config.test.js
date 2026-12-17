@@ -1,5 +1,7 @@
 /**
- * 配置层单元测试：默认值、并行变量对齐、非法值回落、告警文本与去重。
+ * 配置层单元测试：默认值、并行变量对齐、非法值回落、告警文本与去重、
+ * fail-closed 长度校验、默认值引用隔离。
+ *
  * 运行：node --test tests/config.test.js
  */
 import test from "node:test";
@@ -7,6 +9,7 @@ import assert from "node:assert/strict";
 
 import { CONFIG_DEFAULTS } from "../src/config/defaults.js";
 import { loadConfig } from "../src/config/load-config.js";
+import { ConfigError } from "../src/config/errors.js";
 import {
   parseBool,
   parseList,
@@ -15,8 +18,9 @@ import {
   normalizePort,
   parseCookieDomainMode,
   parseParallel,
-  validateUpstreamLists,
-} from "../src/config/validate-config.js";
+  assertUpstreamListsAligned,
+  warnUnreachableRoutes,
+} from "../src/config/parse-config.js";
 
 function captureConsole(method, fn) {
   const original = console[method];
@@ -37,7 +41,7 @@ test("loadConfig({}) 回落到完整默认配置", () => {
   const c = loadConfig({});
   assert.deepEqual(c.allowedHosts, ["example.com"]);
   assert.deepEqual(c.upstreams, CONFIG_DEFAULTS.upstreams);
-  assert.deepEqual(c.upstreamHosts, ["upstream.example.com"]);
+  assert.deepEqual([...c.upstreamOrigins], ["upstream.example.com"]);
   assert.equal(c.rewriteLocation, true);
   assert.equal(c.rewriteCookies, true);
   assert.equal(c.cookieDomainMode, "strip");
@@ -59,7 +63,11 @@ test("三组并行变量按索引一一对应，含非标端口与 http 协议",
     { host: "10.0.0.2", port: "9090", protocol: "http:", publicHost: "app.example.com" },
     { host: "10.0.0.2", port: "20252", protocol: "http:", publicHost: "nas.example.com" },
   ]);
-  assert.deepEqual(c.upstreamHosts, ["10.0.0.2", "10.0.0.2"]);
+  assert.deepEqual(
+    [...c.upstreamOrigins].sort(),
+    ["10.0.0.2:20252", "10.0.0.2:9090"],
+    "同 IP 不同端口必须被视为不同上游身份",
+  );
   assert.deepEqual(c.allowedHosts, ["app.example.com", "nas.example.com"]);
 });
 
@@ -74,6 +82,7 @@ test("端口留空项回落协议默认端口，PUBLIC_HOSTS 留空项回落通�
   assert.equal(c.upstreams[0].publicHost, "app.example.com");
   assert.equal(c.upstreams[1].publicHost, "");
   assert.equal(c.upstreams[0].protocol, "https:");
+  assert.deepEqual([...c.upstreamOrigins].sort(), ["a.example.com:9090", "b.example.com"]);
 });
 
 test("旧版单端口变量 PROXY_UPSTREAM_PORT 对所有上游生效", () => {
@@ -152,14 +161,24 @@ test("normalizePort 覆盖空值、边界、非法值，告警文本不变", () 
 });
 
 test("parseList / parseParallel / parsePositiveInt 的边界语义", () => {
+  const warn = () => {};
   assert.deepEqual(parseList(" A.EXAMPLE.COM , b.example.com ,, ", ["fallback"]), ["a.example.com", "b.example.com"]);
   assert.deepEqual(parseList("", ["fallback"]), ["fallback"]);
   assert.deepEqual(parseParallel("9090,,20252"), ["9090", "", "20252"]);
   assert.deepEqual(parseParallel(undefined), []);
-  assert.equal(parsePositiveInt("1500", 30000), 1500);
-  assert.equal(parsePositiveInt("0", 30000), 30000);
-  assert.equal(parsePositiveInt("abc", 30000), 30000);
-  assert.equal(parsePositiveInt("-5", 30000), 30000);
+  assert.equal(parsePositiveInt("1500", 30000, "PROXY_TIMEOUT_MS", warn), 1500);
+});
+
+test("parsePositiveInt 对 0 / 负数 / 小数 / 非数字告警并回落", () => {
+  for (const bad of ["0", "-5", "80.5", "abc"]) {
+    const { value, lines } = captureConsole("warn", () =>
+      parsePositiveInt(bad, 30000, "PROXY_TIMEOUT_MS", (field, v, reason) =>
+        console.warn(JSON.stringify({ event: "config_warning", field, value: String(v), reason }))));
+    assert.equal(value, 30000, `非法超时 ${bad} 应回落默认值`);
+    assert.equal(parseWarn(lines[0]).field, "PROXY_TIMEOUT_MS");
+    assert.match(parseWarn(lines[0]).reason, /必须是正整数/);
+  }
+  assert.equal(parsePositiveInt(undefined, 30000, "PROXY_TIMEOUT_MS", () => {}), 30000);
 });
 
 test("parseCookieDomainMode 三种取值与非法回落", () => {
@@ -174,25 +193,57 @@ test("parseCookieDomainMode 三种取值与非法回落", () => {
   assert.equal(parseWarn(lines[0]).field, "PROXY_COOKIE_DOMAIN_MODE");
 });
 
-test("validateUpstreamLists 对长度错位与白名单外路由发出结构化告警", () => {
-  const { lines } = captureConsole("warn", () =>
-    validateUpstreamLists({
+test("并行列表长度错位抛 ConfigError（fail-closed），路由域名越界只告警", () => {
+  assert.throws(
+    () => assertUpstreamListsAligned({
       hosts: ["a.example.com", "b.example.com"],
       ports: ["9090"],
-      publicHosts: ["app.example.com", "nas.example.com", "extra.example.com"],
+      publicHosts: ["app.example.com", "nas.example.com"],
+    }),
+    (error) => error instanceof ConfigError && /PROXY_UPSTREAM_PORTS/.test(error.message) && /数量不一致/.test(error.message),
+  );
+
+  assert.throws(
+    () => assertUpstreamListsAligned({
+      hosts: ["a.example.com"],
+      ports: [],
+      publicHosts: ["app.example.com", "extra.example.com"],
+    }),
+    (error) => error instanceof ConfigError && /PROXY_PUBLIC_HOSTS/.test(error.message),
+  );
+
+  const { lines } = captureConsole("warn", () => {
+    warnUnreachableRoutes({
+      publicHosts: ["app.example.com", "nas.example.com"],
       allowedHosts: ["app.example.com"],
       warn: (field, value, reason) =>
         console.warn(JSON.stringify({ event: "config_warning", field, value: String(value), reason })),
-    }));
+    });
+  });
   const logs = lines.map(parseWarn);
-  assert.equal(logs.length, 4);
-  assert.equal(logs[0].field, "PROXY_UPSTREAM_PORTS");
-  assert.match(logs[0].reason, /数量不一致/);
-  assert.equal(logs[1].field, "PROXY_PUBLIC_HOSTS");
-  assert.match(logs[1].reason, /数量不一致/);
-  assert.equal(logs[2].value, "nas.example.com");
-  assert.match(logs[2].reason, /永远不可达/);
-  assert.equal(logs[3].value, "extra.example.com");
+  assert.equal(logs.length, 1);
+  assert.equal(logs[0].value, "nas.example.com");
+  assert.match(logs[0].reason, /永远不可达/);
+});
+
+test("loadConfig 对长度错位 fail-closed（抛 ConfigError 而不是静默错路由）", () => {
+  assert.throws(
+    () => loadConfig({
+      PROXY_UPSTREAM_HOSTS: "a.example.com,b.example.com",
+      PROXY_UPSTREAM_PORTS: "9090",
+    }),
+    ConfigError,
+  );
+});
+
+test("loadConfig 返回的数组/对象不与 CONFIG_DEFAULTS 共享引用", () => {
+  const first = loadConfig({});
+  first.allowedHosts.push("mutated.example.com");
+  first.upstreams[0].host = "mutated.example.com";
+
+  const second = loadConfig({});
+  assert.deepEqual(second.allowedHosts, ["example.com"], "默认白名单不得被原地修改污染");
+  assert.equal(second.upstreams[0].host, "upstream.example.com", "默认上游不得被原地修改污染");
 });
 
 test("loadConfig 的同一 field+value 告警只输出一次（isolate 级去重）", () => {

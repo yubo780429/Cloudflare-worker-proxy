@@ -17,20 +17,20 @@ import {
 import { buildUpstreamRequest } from "../src/proxy/build-request.js";
 import { buildClientResponse } from "../src/proxy/build-response.js";
 import { fetchUpstream } from "../src/proxy/fetch-upstream.js";
-import { createErrorResponse, redactUrl } from "../src/http/errors.js";
+import { createErrorResponse } from "../src/http/errors.js";
 import { createHealthResponse } from "../src/http/health.js";
+import { redactUrl } from "../src/observability/redact.js";
 import worker from "../worker.js";
 
 const incomingUrl = new URL("https://app.example.com/api?q=1");
 const upstreamUrl = new URL("http://10.0.0.2:9090/api?q=1");
 const publicHost = "app.example.com";
-const upstream = { host: "10.0.0.2", port: "9090", protocol: "http:" };
-const config = {
-  upstreamHosts: ["10.0.0.2"],
+const upstream = { host: "10.0.0.2", port: "9090", protocol: "http:", publicHost: "" };
+const upstreamOrigins = new Set(["10.0.0.2:9090"]);
+const policy = {
   rewriteLocation: true,
   rewriteCookies: true,
   cookieDomainMode: "strip",
-  rewriteRequestOrigin: true,
   addDiagnosticHeaders: false,
 };
 
@@ -98,7 +98,7 @@ test("响应头：Alt-Svc / hop-by-hop / Content-Length / Vercel 头一律删除
     "X-Vercel-Id": "x",
     "X-Vercel-Cache": "MISS",
   });
-  sanitizeResponseHeaders(h);
+  sanitizeResponseHeaders(h, { method: "GET", status: 200 });
   assert.equal(h.get("alt-svc"), null, "Alt-Svc 必须删除（必修项）");
   for (const name of HOP_BY_HOP_RESPONSE_HEADERS) {
     assert.equal(h.get(name), null, `逐跳头 ${name} 不应透传`);
@@ -109,21 +109,37 @@ test("响应头：Alt-Svc / hop-by-hop / Content-Length / Vercel 头一律删除
   assert.equal(h.get("content-range"), "bytes 0-9/100", "206 断点续传头应保留");
 });
 
+test("响应头：HEAD 与 304 保留 Content-Length，204 与普通 200 仍删除（P0 修正）", () => {
+  const head = new Headers({ "Content-Length": "1234" });
+  sanitizeResponseHeaders(head, { method: "HEAD", status: 200 });
+  assert.equal(head.get("content-length"), "1234", "HEAD 响应无正文，CL 是唯一体积信息");
+
+  const notModified = new Headers({ "Content-Length": "1234" });
+  sanitizeResponseHeaders(notModified, { method: "GET", status: 304 });
+  assert.equal(notModified.get("content-length"), "1234", "304 的 CL 表示代表体长度");
+
+  const noContent = new Headers({ "Content-Length": "0" });
+  sanitizeResponseHeaders(noContent, { method: "GET", status: 204 });
+  assert.equal(noContent.get("content-length"), null, "RFC 9110 禁止 204 携带 CL");
+
+  const ok = new Headers({ "Content-Length": "10" });
+  sanitizeResponseHeaders(ok, { method: "GET", status: 200 });
+  assert.equal(ok.get("content-length"), null, "流式响应由运行时决定长度");
+});
+
 test("响应头：诊断头默认关闭，开启后带上游主机与端口；>=400 强制 no-store", () => {
   const off = new Headers();
-  applyResponseHeaderPolicy({ headers: off, upstream, config, status: 200 });
+  applyResponseHeaderPolicy({ headers: off, upstream, addDiagnosticHeaders: false, status: 200 });
   assert.equal(off.get("x-reverse-proxy"), null);
   assert.equal(off.get("cache-control"), null);
 
   const on = new Headers();
-  applyResponseHeaderPolicy({
-    headers: on, upstream, config: { ...config, addDiagnosticHeaders: true }, status: 200,
-  });
+  applyResponseHeaderPolicy({ headers: on, upstream, addDiagnosticHeaders: true, status: 200 });
   assert.equal(on.get("x-reverse-proxy"), "cloudflare-worker");
   assert.equal(on.get("x-reverse-proxy-upstream"), "10.0.0.2:9090");
 
   const err = new Headers({ "Cache-Control": "public, max-age=600" });
-  applyResponseHeaderPolicy({ headers: err, upstream, config, status: 502 });
+  applyResponseHeaderPolicy({ headers: err, upstream, addDiagnosticHeaders: false, status: 502 });
   assert.equal(err.get("cache-control"), "no-store");
 });
 
@@ -137,7 +153,7 @@ test("buildUpstreamRequest：两参构造保留 method / 头改写 / redirect=ma
     },
   });
   const out = buildUpstreamRequest({
-    request, incomingUrl, upstreamUrl, publicHost, upstream, config,
+    request, incomingUrl, upstreamUrl, publicHost, upstream, rewriteRequestOrigin: true,
   });
   assert.equal(out.method, "GET");
   assert.equal(out.url, "http://10.0.0.2:9090/api?q=1");
@@ -147,6 +163,25 @@ test("buildUpstreamRequest：两参构造保留 method / 头改写 / redirect=ma
   assert.equal(out.headers.get("origin"), "http://10.0.0.2:9090/");
   assert.equal(out.headers.get("authorization"), "Bearer t");
   assert.equal(out.body, null, "GET 请求体保持 null，不缓冲重建");
+});
+
+test("buildUpstreamRequest：POST 流式 body 原样透传（duplex 已设置）", async () => {
+  const request = new Request("https://app.example.com/api?q=1", {
+    method: "POST",
+    body: new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("hello-body"));
+        controller.close();
+      },
+    }),
+    duplex: "half",
+  });
+  const out = buildUpstreamRequest({
+    request, incomingUrl, upstreamUrl, publicHost, upstream, rewriteRequestOrigin: false,
+  });
+  assert.equal(out.method, "POST");
+  assert.notEqual(out.body, null, "流式请求体不得被丢弃");
+  assert.equal(await out.text(), "hello-body", "正文逐字节透传");
 });
 
 test("buildClientResponse：保留状态码、三条 Cookie、头清理，正文按流传递", async () => {
@@ -161,7 +196,7 @@ test("buildClientResponse：保留状态码、三条 Cookie、头清理，正文
   });
 
   const out = buildClientResponse({
-    upstreamResponse, incomingUrl, publicHost, upstream, config,
+    upstreamResponse, incomingUrl, publicHost, upstream, upstreamOrigins, method: "GET", policy,
   });
   assert.equal(out.status, 200);
   assert.equal(out.statusText, "OK");
@@ -172,24 +207,40 @@ test("buildClientResponse：保留状态码、三条 Cookie、头清理，正文
   assert.equal(await out.text(), "stream-body", "正文内容未被读取或重建");
 });
 
+test("buildClientResponse：rewriteCookies=false 时原样透传 Cookie", async () => {
+  const upstreamHeaders = new Headers();
+  upstreamHeaders.append("Set-Cookie", "a=1; Domain=upstream.example.com; Path=/");
+  const upstreamResponse = new Response("x", { status: 200, headers: upstreamHeaders });
+
+  const out = buildClientResponse({
+    upstreamResponse,
+    incomingUrl,
+    publicHost,
+    upstream,
+    upstreamOrigins,
+    method: "GET",
+    policy: { ...policy, rewriteCookies: false },
+  });
+  assert.equal(out.headers.getSetCookie()[0], "a=1; Domain=upstream.example.com; Path=/");
+});
+
 test("fetchUpstream：成功返回原 Response 且未超时", async () => {
-  const original = globalThis.fetch;
   const expected = new Response("ok");
-  globalThis.fetch = async () => expected;
-  try {
-    const r = await fetchUpstream({ upstreamRequest: new Request("http://x/"), upstreamUrl, timeoutMs: 1000 });
-    assert.equal(r.timedOut, false);
-    assert.strictEqual(r.response, expected);
-  } finally {
-    globalThis.fetch = original;
-  }
+  let received = null;
+  const fetchImpl = async (req) => { received = req; return expected; };
+
+  const r = await fetchUpstream({
+    upstreamRequest: new Request("http://x/"), upstreamUrl, timeoutMs: 1000, fetchImpl,
+  });
+  assert.equal(r.timedOut, false);
+  assert.strictEqual(r.response, expected);
+  assert.ok(received, "fetch 实现被调用");
 });
 
 test("fetchUpstream：TTFB 超时返回 timedOut，日志 URL 已脱敏", async () => {
-  const original = globalThis.fetch;
   const originalError = console.error;
   const lines = [];
-  globalThis.fetch = (_req, init) => new Promise((_resolve, reject) => {
+  const fetchImpl = (_req, init) => new Promise((_resolve, reject) => {
     init.signal.addEventListener("abort", () => {
       const e = new Error("aborted");
       e.name = "AbortError";
@@ -202,6 +253,7 @@ test("fetchUpstream：TTFB 超时返回 timedOut，日志 URL 已脱敏", async 
       upstreamRequest: new Request("http://x/"),
       upstreamUrl: new URL("http://10.0.0.2:9090/dns-query?dns=SECRET"),
       timeoutMs: 20,
+      fetchImpl,
     });
     assert.equal(r.timedOut, true);
     assert.equal(r.response, null);
@@ -210,22 +262,16 @@ test("fetchUpstream：TTFB 超时返回 timedOut，日志 URL 已脱敏", async 
     assert.equal(log.upstreamUrl, "http://10.0.0.2:9090/dns-query", "查询串不得进日志");
     assert.equal(log.timeoutMs, 20);
   } finally {
-    globalThis.fetch = original;
     console.error = originalError;
   }
 });
 
 test("fetchUpstream：非 AbortError 向上抛出，交由入口统一转 502", async () => {
-  const original = globalThis.fetch;
-  globalThis.fetch = async () => { throw new Error("connect failed"); };
-  try {
-    await assert.rejects(
-      () => fetchUpstream({ upstreamRequest: new Request("http://x/"), upstreamUrl, timeoutMs: 1000 }),
-      /connect failed/,
-    );
-  } finally {
-    globalThis.fetch = original;
-  }
+  const fetchImpl = async () => { throw new Error("connect failed"); };
+  await assert.rejects(
+    () => fetchUpstream({ upstreamRequest: new Request("http://x/"), upstreamUrl, timeoutMs: 1000, fetchImpl }),
+    /connect failed/,
+  );
 });
 
 test("createErrorResponse：状态码、正文与四个响应头固定", async () => {
@@ -239,21 +285,22 @@ test("createErrorResponse：状态码、正文与四个响应头固定", async (
 });
 
 test("createHealthResponse：默认不泄露上游，诊断模式才附带", async () => {
-  const c = { ...config, upstreams: [upstream], addDiagnosticHeaders: false };
-  const plain = await createHealthResponse({ publicHost, config: c }).json();
+  const plain = await createHealthResponse({
+    publicHost, upstreams: [upstream], addDiagnosticHeaders: false,
+  }).json();
   assert.equal(plain.status, "ok");
   assert.equal(plain.service, "cloudflare-worker-reverse-proxy");
   assert.equal(plain.publicHost, publicHost);
   assert.equal("upstreams" in plain, false);
 
   const diag = await createHealthResponse({
-    publicHost, config: { ...c, addDiagnosticHeaders: true },
+    publicHost, upstreams: [upstream], addDiagnosticHeaders: true,
   }).json();
   assert.deepEqual(diag.upstreams, [upstream]);
 });
 
 test("redactUrl：剔除查询串与哈希，无效 URL 返回占位符", () => {
-  assert.equal(redactUrl("https://a.example.com/p?token=SECRET#frag"), "https://a.example.com/p");
+  assert.equal(redactUrl("https://a.example.com/p?token=[redacted]"), "https://a.example.com/p");
   assert.equal(redactUrl("not-a-url"), "<unparseable-url>");
 });
 
@@ -275,7 +322,7 @@ test("入口顶层异常兜底：选路失败统一转 502 + upstream-request-fa
   console.error = (...a) => errorLines.push(a.join(" "));
   try {
     const res = await worker.fetch(
-      new Request("https://app.example.com/x?token=SECRET"),
+      new Request("https://app.example.com/x?token=[redacted]"),
       {
         PROXY_ALLOWED_HOSTS: "app.example.com",
         PROXY_UPSTREAM_HOSTS: "10.0.0.2",
