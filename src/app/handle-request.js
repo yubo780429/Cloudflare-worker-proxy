@@ -1,13 +1,16 @@
 /**
  * 请求生命周期编排（唯一流程协调者）。
  *
- * 从原 worker.js 的 handleRequest 逐字搬移，未改行为。
- *
  * 固定顺序（拆分时不得调整）：
  *   入口 Host 白名单 → 健康检查 → 选上游 → 构造转发请求
  *   → 上游 fetch（TTFB 超时） → 101 直通 → 构造客户端响应
  *
  * 底层模块只接收参数并返回结果，不反向导入本文件。
+ *
+ * 本模块只消费 `Config` 的 4 个字段（allowedHosts / enableHealthCheck /
+ * upstreams / upstreamTimeoutMs），其余字段以 `policy` 切片下传给
+ * `buildClientResponse`——这样「新增配置项」不会让编排层变成
+ * 事实上的配置总线。
  */
 import { createErrorResponse } from "../http/errors.js";
 import { createHealthResponse } from "../http/health.js";
@@ -20,10 +23,11 @@ import { buildClientResponse } from "../proxy/build-response.js";
  * 处理客户端传入的请求。
  *
  * @param {Request} request
- * @param {object} config
+ * @param {import("../types.js").Config} config
+ * @param {{ fetchImpl?: typeof globalThis.fetch }} [options] 依赖注入点（测试用）
  * @returns {Promise<Response>}
  */
-export async function handleRequest(request, config) {
+export async function handleRequest(request, config, { fetchImpl = globalThis.fetch } = {}) {
   const incomingUrl = new URL(request.url);
   const publicHost = incomingUrl.hostname.toLowerCase();
 
@@ -53,7 +57,11 @@ export async function handleRequest(request, config) {
     incomingUrl.pathname === "/__proxy_health" &&
     request.method === "GET"
   ) {
-    return createHealthResponse({ publicHost, config });
+    return createHealthResponse({
+      publicHost,
+      upstreams: config.upstreams,
+      addDiagnosticHeaders: config.addDiagnosticHeaders,
+    });
   }
 
   /**
@@ -75,8 +83,9 @@ export async function handleRequest(request, config) {
    * 复制原始 URL。
    *
    * 原始路径和查询参数都会完整保留，只替换协议、主机名和端口。
+   * `new URL(URL)` 直接拷贝，不需要经过字符串往返。
    */
-  const upstreamUrl = new URL(incomingUrl.toString());
+  const upstreamUrl = new URL(incomingUrl);
 
   upstreamUrl.protocol = upstream.protocol;
   upstreamUrl.hostname = upstream.host;
@@ -88,13 +97,14 @@ export async function handleRequest(request, config) {
     upstreamUrl,
     publicHost,
     upstream,
-    config,
+    rewriteRequestOrigin: config.rewriteRequestOrigin,
   });
 
   const { response: upstreamResponse, timedOut } = await fetchUpstream({
     upstreamRequest,
     upstreamUrl,
     timeoutMs: config.upstreamTimeoutMs,
+    fetchImpl,
   });
 
   if (timedOut) {
@@ -120,6 +130,13 @@ export async function handleRequest(request, config) {
     incomingUrl,
     publicHost,
     upstream,
-    config,
+    upstreamOrigins: config.upstreamOrigins,
+    method: request.method,
+    policy: {
+      rewriteLocation: config.rewriteLocation,
+      rewriteCookies: config.rewriteCookies,
+      cookieDomainMode: config.cookieDomainMode,
+      addDiagnosticHeaders: config.addDiagnosticHeaders,
+    },
   });
 }

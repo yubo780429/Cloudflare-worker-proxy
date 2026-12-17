@@ -1,35 +1,25 @@
 /**
- * 统一错误出口：错误响应构造 + 错误日志 URL 脱敏。
+ * 统一错误出口：错误响应构造。
  *
- * 从原 worker.js 的 createErrorResponse / redactUrl 逐字搬移。
- * 两者同属「错误出口」职责，放在同一模块避免为一个 8 行工具函数
- * 单独建 utils 层（遵循不过度拆分的原则）。
+ * 日志脱敏（`redactUrl`）已下沉到 `observability/redact.js`——
+ * 它被三处共用，寄居在这里会让 proxy 层横向依赖 HTTP 出口层。
+ *
+ * 错误码是运维契约：`X-Proxy-Error` 头与响应体保持一致，
+ * 排障时按错误码定位比按状态码更精确（421/500/502/504 都可能
+ * 由多个原因触发）。
+ *
+ *   421 host-not-allowed       入口 Host 不在白名单
+ *   500 config-invalid         配置本身不合法（fail-closed）
+ *   502 upstream-request-failed 上游不可达 / 选路失败 / 未预期异常
+ *   504 upstream-timeout       等待上游响应头超时
  */
-
-/**
- * URL 脱敏：仅保留 origin + 路径，剔除查询串和哈希。
- *
- * 用于日志输出——查询串可能携带 token、会话 ID 等凭证，
- * 不应明文写入 Workers Logs / Logpush。
- *
- * @param {string} url
- * @returns {string}
- */
-export function redactUrl(url) {
-  try {
-    const parsed = new URL(url);
-    return `${parsed.origin}${parsed.pathname}`;
-  } catch {
-    return "<unparseable-url>";
-  }
-}
 
 /**
  * 创建统一格式的错误响应。
  *
  * @param {number} status HTTP 状态码
  * @param {string} message 对外显示的信息
- * @param {string} errorCode 内部错误代码
+ * @param {string} errorCode 内部错误代码（机器可读）
  * @returns {Response}
  */
 export function createErrorResponse(

@@ -1,8 +1,20 @@
 {
   "name": "cloudflare-worker-reverse-proxy",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
+  "description": "Cloudflare Worker 全协议反向代理：入口白名单、非标端口、Location/Cookie/Origin 改写、TTFB 超时",
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
-    "test": "node --test \"tests/*.test.js\""
+    "test": "node --test \"tests/*.test.js\"",
+    "typecheck": "tsc --noEmit",
+    "check": "npm run typecheck && npm test",
+    "verify:upstream": "node proxy-verify/upstream-server.js",
+    "verify:local": "node proxy-verify/run-local.js"
+  },
+  "devDependencies": {
+    "typescript": "5.7.3"
   }
 }

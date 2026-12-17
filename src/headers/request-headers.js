@@ -1,9 +1,20 @@
 /**
  * 发往上游的请求头策略。
  *
- * 从原 worker.js buildUpstreamRequest 的头部处理部分逐字搬移。
  * 只负责「删除伪造头 + 重建可信头」，不构造 Request，也不做
  * Origin / Referer 改写（后者属于 rewrite 层）。
+ *
+ * 安全边界：客户端可以伪造任何 `X-Forwarded-*` / `Forwarded` /
+ * `X-Real-IP`，但**不能**伪造 `CF-Connecting-IP`——该头由 Cloudflare
+ * 边缘在 Worker 之前写入，客户端无法覆盖。因此 XFF 只信任它。
+ */
+
+/**
+ * @param {object} params
+ * @param {Request} params.request
+ * @param {URL} params.incomingUrl
+ * @param {string} params.publicHost 对外域名（小写，不含端口）
+ * @returns {Headers}
  */
 export function createForwardHeaders({ request, incomingUrl, publicHost }) {
   const headers = new Headers(request.headers);

@@ -150,4 +150,63 @@ wrangler 4.160.0 + 两个本地上游 `127.0.0.1:9090` / `127.0.0.1:20252`，`PR
 - **配置隐患（本次已处理）**：本地 `wrangler.toml` 被重置为空值模板（`account_id` / `PROXY_ALLOWED_HOSTS` / `PROXY_UPSTREAM_HOSTS` / `PROXY_UPSTREAM_PORTS` 全空）。用这份配置部署会同时触发白名单空 → 421、端口空 → 回落 443，必然复现同一故障。已加醒目注释：部署前必填 4 项、非标端口必须显式填写、`wrangler deploy` 会覆盖 Dashboard 同名变量、白名单必须包含线上实际使用的自定义域名；按隐私脱敏约定未填回真实值。
 - **排障映射**：`421` = 白名单缺域名；`502/504` = 上游主机 / 端口 / 协议变量错；`200` 但非 `application/dns-message` = 用了 JSON API 或路径写错（上游仅 RFC 8484 `/dns-query`）；以 IP 直连且 Host 为 IP 同样会 421。
 
-逐项原始数据与服务器侧等价复跑命令见 `cloudflare-reverse-proxy/log.md` 第七章。
+逐项原始数据与服务器侧等价复跑命令见 `cloudflare-reverse-proxy/log.md` 第七章（该文件未随仓库提供）。
+
+## 十二、全量重构与验证（2026-12-17）
+
+### 重构范围
+
+按「十六个模块全量重构 + 修 P0 + 四项验收门槛」执行。目录从 7 组 15 模块调整为 9 组 19 模块，新增 `url/authority.js`、`config/errors.js`、`observability/redact.js`、`types.js`；`config/validate-config.js` 更名为 `config/parse-config.js`（原名与实际职责不符：它绝大部分工作是解析与规范化，不是校验）。
+
+### 行为变更（仅 4 处，均为已批准的修正）
+
+| # | 位置 | 变更前 | 变更后 | 收益 |
+|---|---|---|---|---|
+| ① | `rewrite/location.js` | 只比较 hostname | 比较 `host:port`（默认端口已归一化） | 同 IP 多端口不再串服务：存储 20252 的重定向不会被改写到面板的对外域名 |
+| ② | `headers/response-headers.js` | 无条件删除 `Content-Length` | HEAD / 304 保留，204 与普通响应仍删除 | `curl -I` 恢复资源体积信息，符合 RFC 9110 |
+| ③ | `rewrite/location.js` 日志 | 记录 Location 原值 | 经 `redactUrl` 脱敏 | 消除 OAuth code / 一次性 token 进日志的泄露面 |
+| ④ | `config/parse-config.js` | 并行列表长度错位仅告警 | 抛 `ConfigError` → 500 `config-invalid` | 把「静默错路由」变成部署期硬失败 |
+
+其余全部为结构搬移。49 个既有断言的语义保持不变，其中 2 处按上表更新预期值（`rewrite.test.js` 的跨端口用例、`response-headers` 的 Content-Length 用例）。
+
+### 结构改进（无行为变化）
+
+- **config 上帝参数消除**：`buildClientResponse` 改为接收 `policy` 切片（4 个具名字段），`buildUpstreamRequest` 接收 `rewriteRequestOrigin` 单值，`applyResponseHeaderPolicy` 接收 `addDiagnosticHeaders` 单值。测试不再需要伪造完整 `Config` 形状。
+- **双源真相收敛**：`upstreamHosts: string[]` 替换为 `upstreamOrigins: Set<string>`（`host[:port]`），由 `url/authority.js` 的 `originKey` 统一派生。
+- **两处 URL 改写合并**：Location（upstream→public）与 Origin/Referer（public→upstream）共用 `remapAuthority`。
+- **Set-Cookie 三路径合并**：`keep` / `strip` / `rewrite` 由单一 `applySetCookiePolicy({ mode })` 处理，消除 `if/else` 分流。
+- **默认值引用隔离**：`loadConfig` 返回浅拷贝，`parseList` 对数组 fallback 返回拷贝——默认配置不再可能被原地修改污染（新增回归测试锁定）。
+- **跨运行时兼容**：`buildUpstreamRequest` 补 `duplex: "half"`，POST 流式 body 在 Node / undici 下不再抛 `RequestInit: duplex option is required`。此前测试只覆盖 GET，该路径从未被执行。
+- **依赖注入**：`fetchUpstream` / `handleRequest` 接受 `fetchImpl`，测试不再 monkey-patch `globalThis.fetch`。
+
+### 校验结果
+
+| 项目 | 命令 | 结果 |
+|---|---|---|
+| 单元测试 | `npm test` | **66/66 PASS**（49 既有 + 17 新增） |
+| 类型检查 | `tsc --noEmit -p jsconfig.json` | **0 error**（`strict` + `noUncheckedIndexedAccess`） |
+| 端到端（离线） | `node proxy-verify/run-all.js` | **7/7 PASS** |
+| 语法检查 | `node --check` × 全部脚手架 | PASS |
+
+端到端逐项：
+
+```
+PASS  test-headers   (伪造头清除 / 可信头重建)
+PASS  test-cookies   (3 条 Set-Cookie 逐条透传 + Domain strip)
+PASS  test-timeout   (504 @ 1596ms，窗口内 200)
+PASS  test-sse       (5 条事件，间隔 992/1008/1007/1012ms)
+PASS  test-doh       (POST/GET 各 45B，逐字节一致)
+PASS  test-grpc      (trailers-only ✅ / gRPC-Web ✅ / 原生 trailers 按预期丢失)
+PASS  test-ports     (app.test→9301 / nas.test→9302 / evil.test→421)
+```
+
+### 未执行项（如实记录）
+
+- **WebSocket 用例**（`proxy-verify/test-ws.js`、`ws-longevity.js`）需要 `wrangler dev` 提供 101 升级能力，本环境无法联网拉取 wrangler，**未执行**。脚本已就绪，命令见 `proxy-verify/README.md`。
+- **真实 Cloudflare 部署验证**（边缘端口、TLS 回源、Alt-Svc 实际删除）未重跑，结论沿用第十一章。
+- **`npm run typecheck` 未能在本机跑通**：`typescript` 无法通过 npm 安装（网络受限），类型检查使用本机已有的 tsc 5.9.3 二进制（`--noEmit -p jsconfig.json`）执行，结果同上。联网环境 `npm install` 后该脚本可直接工作。
+
+### 环境注记
+
+- 本机 8787 / 8788 端口被 Hyper-V 排除段占用（表现为 `EACCES: permission denied`），脚手架统一改用 18787 / 18788 / 9301 / 9302。
+- `run-local.js` 用 Node 的 `http.Server` 承载 `worker.js`，与 workerd 的差异（无 101 升级、无 `Headers.getAll`、无 `cf-connecting-ip`）已在 `proxy-verify/README.md` 列明。涉及 Cloudflare 边缘行为的结论仍以 wrangler / 真实部署为准。

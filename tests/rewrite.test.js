@@ -1,9 +1,9 @@
 /**
- * 改写层单元测试：Location / Set-Cookie / Origin-Referer。
+ * 改写层单元测试：Location / Set-Cookie / Origin-Referer / authority 归一化。
  *
- * 说明：本组断言锁定「拆分前既有行为」，包括已知但不在此次拆分
- * 范围内修正的两点——只比较 hostname 导致的跨端口误改写、相对
- * Location 被改写成绝对地址。它们作为回归基线，不是正确性背书。
+ * 本组锁定「重构后的正确行为」，其中两处是**修正**而非沿用：
+ *   1. 跨端口跳转不再被改写（此前同主机不同端口会串服务）；
+ *   2. Location 解析失败的日志已脱敏（此前原值进日志，可能泄露 OAuth code）。
  *
  * 运行：node --test tests/rewrite.test.js
  */
@@ -12,23 +12,23 @@ import assert from "node:assert/strict";
 
 import { rewriteLocationHeader } from "../src/rewrite/location.js";
 import {
-  rewriteSetCookieHeaders,
-  copySetCookieHeaders,
+  applySetCookiePolicy,
   getSetCookieValues,
 } from "../src/rewrite/cookies.js";
 import {
   rewriteRequestHeaderUrl,
   applyOriginRefererRewrite,
 } from "../src/rewrite/origin-referer.js";
+import { originKey, upstreamOrigin, remapAuthority } from "../src/url/authority.js";
 
 const incomingUrl = new URL("https://app.example.com/page");
 const publicHost = "app.example.com";
 const upstream = { host: "10.0.0.2", port: "9090", protocol: "http:" };
-const config = { upstreamHosts: ["10.0.0.2"] };
+const upstreamOrigins = new Set(["10.0.0.2:9090"]);
 
-function locationCase(location) {
+function locationCase(location, origins = upstreamOrigins) {
   const headers = new Headers({ location });
-  rewriteLocationHeader({ headers, incomingUrl, publicHost, upstream, config });
+  rewriteLocationHeader({ headers, incomingUrl, publicHost, upstream, upstreamOrigins: origins });
   return headers.get("location");
 }
 
@@ -46,37 +46,55 @@ test("Location：第三方跳转保持原样（OAuth / 支付）", () => {
   );
 });
 
-test("Location：相对跳转按现有实现被改写为绝对地址", () => {
+test("Location：相对跳转改写为绝对地址，且解析基底带端口", () => {
   assert.equal(locationCase("/login"), "https://app.example.com/login");
 });
 
-test("Location：同主机跨端口跳转当前也会被改写（回归基线）", () => {
+test("Location：同主机跨端口不再被改写（P0 修正，防止多服务串台）", () => {
   assert.equal(
     locationCase("http://10.0.0.2:20252/login"),
-    "https://app.example.com/login",
+    "http://10.0.0.2:20252/login",
+    "存储端口的跳转不得被改写到面板的对外域名",
   );
 });
 
 test("Location：无 Location 头时不报错", () => {
   const headers = new Headers();
   assert.doesNotThrow(() =>
-    rewriteLocationHeader({ headers, incomingUrl, publicHost, upstream, config }));
+    rewriteLocationHeader({ headers, incomingUrl, publicHost, upstream, upstreamOrigins }));
   assert.equal(headers.get("location"), null);
 });
 
-test("Location：无效 URL 保留原值并输出结构化告警", () => {
-  const headers = new Headers({ location: "http://[" });
+test("Location：无效 URL 保留原值，日志已脱敏", () => {
+  const headers = new Headers({ location: "http://[?token=SECRET" });
   const original = console.warn;
   const lines = [];
   console.warn = (...a) => lines.push(a.join(" "));
   try {
-    rewriteLocationHeader({ headers, incomingUrl, publicHost, upstream, config });
+    rewriteLocationHeader({ headers, incomingUrl, publicHost, upstream, upstreamOrigins });
   } finally {
     console.warn = original;
   }
-  assert.equal(headers.get("location"), "http://[");
+  assert.match(headers.get("location") ?? "", /^http:\/\/\[/);
   assert.equal(lines.length, 1);
-  assert.equal(JSON.parse(lines[0]).event, "location_header_parse_failed");
+  const log = JSON.parse(lines[0]);
+  assert.equal(log.event, "location_header_parse_failed");
+  assert.equal(log.location, "<unparseable-url>", "不可解析的 Location 必须整体脱敏");
+  assert.ok(!lines[0].includes("SECRET"), "查询串不得进入日志");
+});
+
+test("authority：默认端口归一化，IPv6 自动补方括号", () => {
+  assert.equal(originKey({ protocol: "https:", host: "example.com", port: "" }), "example.com");
+  assert.equal(originKey({ protocol: "http:", host: "example.com", port: "" }), "example.com");
+  assert.equal(originKey({ protocol: "http:", host: "10.0.0.2", port: "9090" }), "10.0.0.2:9090");
+  assert.equal(originKey({ protocol: "http:", host: "::1", port: "9090" }), "[::1]:9090");
+  assert.equal(upstreamOrigin({ protocol: "https:", host: "example.com", port: "" }), "https://example.com");
+});
+
+test("authority：remapAuthority 只改协议/主机/端口，路径与查询串保留", () => {
+  const url = new URL("https://app.example.com/a/b?x=1#h");
+  remapAuthority(url, { protocol: "http:", host: "10.0.0.2", port: "9090" });
+  assert.equal(url.toString(), "http://10.0.0.2:9090/a/b?x=1#h");
 });
 
 const COOKIES = [
@@ -93,11 +111,11 @@ function sourceCookieHeaders() {
 
 test("Set-Cookie：strip 模式逐条移除 Domain，保留 Expires 中的逗号", () => {
   const target = new Headers();
-  rewriteSetCookieHeaders({
+  applySetCookiePolicy({
     targetHeaders: target,
     sourceHeaders: sourceCookieHeaders(),
     publicHost: "app.example.com",
-    cookieDomainMode: "strip",
+    mode: "strip",
   });
   const got = target.getSetCookie();
   assert.equal(got.length, 3, "三条 Set-Cookie 必须逐条保留");
@@ -108,11 +126,11 @@ test("Set-Cookie：strip 模式逐条移除 Domain，保留 Expires 中的逗号
 
 test("Set-Cookie：rewrite 模式把 Domain 改写为对外域名", () => {
   const target = new Headers();
-  rewriteSetCookieHeaders({
+  applySetCookiePolicy({
     targetHeaders: target,
     sourceHeaders: sourceCookieHeaders(),
     publicHost: "app.example.com",
-    cookieDomainMode: "rewrite",
+    mode: "rewrite",
   });
   const got = target.getSetCookie();
   assert.equal(got.length, 3);
@@ -121,9 +139,14 @@ test("Set-Cookie：rewrite 模式把 Domain 改写为对外域名", () => {
   assert.ok(!got[1].includes("Domain="), "本来没有 Domain 的 Cookie 不应被补写");
 });
 
-test("Set-Cookie：关闭改写时原样逐条复制", () => {
+test("Set-Cookie：keep 模式原样逐条复制", () => {
   const target = new Headers();
-  copySetCookieHeaders(target, sourceCookieHeaders());
+  applySetCookiePolicy({
+    targetHeaders: target,
+    sourceHeaders: sourceCookieHeaders(),
+    publicHost: "app.example.com",
+    mode: "keep",
+  });
   assert.deepEqual(target.getSetCookie(), COOKIES);
 });
 

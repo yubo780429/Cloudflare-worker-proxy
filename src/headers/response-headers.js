@@ -1,9 +1,11 @@
 /**
  * 返回给客户端的响应头策略。
  *
- * 从原 worker.js 的 HOP_BY_HOP_RESPONSE_HEADERS、
- * copyResponseHeaders 及 buildClientResponse 的头部清理/诊断部分
- * 逐字搬移。函数按原调用顺序由 build-response.js 组装。
+ * 三个函数按固定顺序由 `build-response.js` 组装：
+ *   copyResponseHeaders → sanitizeResponseHeaders → applyResponseHeaderPolicy
+ *
+ * 顺序不可交换：清理必须在诊断头写入之前（否则诊断头会被删），
+ * 缓存策略必须在状态码已知之后。
  */
 
 /**
@@ -26,7 +28,8 @@ export const HOP_BY_HOP_RESPONSE_HEADERS = [
 /**
  * 复制普通响应头，但跳过 Set-Cookie。
  *
- * 多个 Set-Cookie 必须保持为多个独立响应头，不能使用逗号合并。
+ * 多个 Set-Cookie 必须保持为多个独立响应头，不能使用逗号合并，
+ * 因此由 `rewrite/cookies.js` 单独处理。
  *
  * @param {Headers} sourceHeaders
  * @returns {Headers}
@@ -43,8 +46,35 @@ export function copyResponseHeaders(sourceHeaders) {
   return targetHeaders;
 }
 
-/** 清理不应透传给客户端的上游响应头。 */
-export function sanitizeResponseHeaders(headers) {
+/**
+ * 该响应是否允许保留 Content-Length。
+ *
+ * RFC 9110 §8.6：
+ *   - HEAD：响应没有正文，Content-Length 是客户端唯一能拿到的体积信息；
+ *   - 304：Content-Length 表示「若返回 200 时的代表体长度」，允许保留；
+ *   - 204 与其余状态码：必须删除（由流式响应自行决定分块）。
+ *
+ * 此前无条件删除，导致 `curl -I` 拿不到资源体积。
+ *
+ * @param {string} method
+ * @param {number} status
+ * @returns {boolean}
+ */
+function mayCarryContentLength(method, status) {
+  if (status === 304) {
+    return true;
+  }
+  return method === "HEAD";
+}
+
+/**
+ * 清理不应透传给客户端的上游响应头。
+ *
+ * @param {Headers} headers 原地修改
+ * @param {{ method: string, status: number }} context
+ * @returns {void}
+ */
+export function sanitizeResponseHeaders(headers, { method, status }) {
   /**
    * 删除部分上游平台诊断信息。
    *
@@ -83,17 +113,28 @@ export function sanitizeResponseHeaders(headers) {
    *
    * 注意：206 响应的 Content-Range 会保留，断点续传不受影响。
    */
-  headers.delete("content-length");
+  if (!mayCarryContentLength(method, status)) {
+    headers.delete("content-length");
+  }
 }
 
-/** 诊断头开关与错误响应缓存策略。 */
-export function applyResponseHeaderPolicy({ headers, upstream, config, status }) {
+/**
+ * 诊断头开关与错误响应缓存策略。
+ *
+ * @param {object} params
+ * @param {Headers} params.headers 原地修改
+ * @param {import("../types.js").Upstream} params.upstream
+ * @param {boolean} params.addDiagnosticHeaders
+ * @param {number} params.status
+ * @returns {void}
+ */
+export function applyResponseHeaderPolicy({ headers, upstream, addDiagnosticHeaders, status }) {
   /**
    * 可选的诊断响应头。
    *
    * 默认关闭。开启后会暴露上游域名，仅排查问题时使用。
    */
-  if (config.addDiagnosticHeaders) {
+  if (addDiagnosticHeaders) {
     headers.set(
       "X-Reverse-Proxy",
       "cloudflare-worker",
